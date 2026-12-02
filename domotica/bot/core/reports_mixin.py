@@ -21,6 +21,7 @@ KNOWN_DEVICE_NAMES = {
     "Allarme.shelly": ("Relè Allarme Garage", "🚨"),
     "AllarmeIO.shelly": ("Modulo IO Allarmi", "🛡️"),
     "PowerMeterBox.shelly": ("PowerMeterBox", "🔌"),
+    "Presepe.shelly": ("Presepe", "🎄"),
     "garage": ("Garage", "🚗")
 }
 

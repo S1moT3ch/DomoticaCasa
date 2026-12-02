@@ -162,6 +162,24 @@ class ParsersMixin:
                     if self.notification_callback:
                         self.notification_callback("alarm_house", msg)
 
+                    # Automazione Presepe (Allarme Casa -> Presepe.home shutdown + Presepe.shelly)
+                    self.presepe_auto_seq = getattr(self, "presepe_auto_seq", 0) + 1
+                    seq_id = self.presepe_auto_seq
+                    if new_state:
+                        threading.Thread(
+                            target=self._auto_presepe_shutdown_on_arm,
+                            args=(seq_id,),
+                            daemon=True,
+                            name="PresepeAutoShutdown"
+                        ).start()
+                    else:
+                        threading.Thread(
+                            target=self._auto_presepe_on_disarm,
+                            args=(seq_id,),
+                            daemon=True,
+                            name="PresepeAutoOn"
+                        ).start()
+
                 # In Modalità Vacanza: se l'allarme viene disinserito, forziamo le telecamere a rimanere ACCESE
                 if not new_state and self.is_vacation_mode():
                     print(f"[VACATION GUARD] Input Allarme {channel_id} disinserito in Modalità Vacanza: forzo la riaccensione delle telecamere!")
@@ -181,6 +199,77 @@ class ParsersMixin:
                 if not new_state and self.is_vacation_mode():
                     print("[VACATION GUARD] Spegnimento Output 0 di AllarmeIO (Camera Corridoio) intercettato in Modalità Vacanza! Riaccensione automatica...")
                     threading.Thread(target=self._force_vacation_cameras_on, daemon=True).start()
+
+
+    def _set_presepe_shelly_power(self, is_on):
+        """Accende o spegne l'output 0 di Presepe.shelly (Shelly 1 Mini Gen3) via RPC MQTT."""
+        if not self.client:
+            print("[PRESEPE AUTO] Client MQTT non disponibile per Presepe.shelly.")
+            return False
+        payload = json.dumps({
+            "id": 1,
+            "src": "Presepe.shelly/rpc",
+            "method": "Switch.Set",
+            "params": {"id": 0, "on": bool(is_on)}
+        })
+        self.client.publish("Presepe.shelly/rpc", payload)
+        print(f"[PRESEPE AUTO] Presepe.shelly/rpc -> Switch.Set on={bool(is_on)}")
+        return True
+
+    def _auto_presepe_on_disarm(self, seq_id):
+        """Allarme Casa disinserito -> accende Presepe.shelly."""
+        try:
+            with self.lock:
+                if getattr(self, "presepe_auto_seq", 0) != seq_id:
+                    return
+                self._set_presepe_shelly_power(True)
+                if getattr(self, "event_logger", None) is not None:
+                    self.event_logger.log_event("command", "Automazione Allarme", "Allarme Casa disinserito 🔓 -> Presepe.shelly ACCESO 🟢")
+        except Exception as e:
+            print(f"[!] Errore _auto_presepe_on_disarm: {e}")
+
+    def _auto_presepe_shutdown_on_arm(self, seq_id):
+        """Allarme Casa inserito -> lancia shutdown animato su Presepe.home e poi spegne Presepe.shelly."""
+        try:
+            with self.lock:
+                if getattr(self, "presepe_auto_seq", 0) != seq_id:
+                    return
+                if not self.client:
+                    return
+                t_start = time.time()
+                self.client.publish("Presepe.home/cmd/shutdown", "")
+                print("[PRESEPE AUTO] Inviato comando shutdown su Presepe.home/cmd/shutdown")
+                is_offline = (getattr(self, "presepe_online", "online") == "offline")
+
+            if is_offline:
+                time.sleep(1.0)
+            else:
+                deadline = t_start + 15.0
+                while time.time() < deadline:
+                    time.sleep(0.5)
+                    with self.lock:
+                        if getattr(self, "presepe_auto_seq", 0) != seq_id:
+                            print("[PRESEPE AUTO] Shutdown Presepe annullato: allarme disinserito nel frattempo.")
+                            return
+                        st = getattr(self, "presepe_state", None)
+                        st_ts = getattr(self, "presepe_state_ts", 0.0)
+                        if st_ts > t_start and isinstance(st, dict):
+                            led_off = (st.get("on") is False)
+                            relays = st.get("relays", [])
+                            relays_off = isinstance(relays, list) and all(not r for r in relays)
+                            if led_off and relays_off:
+                                print("[PRESEPE AUTO] ESP32 ha confermato spegnimento completo su Presepe.home/state.")
+                                break
+                time.sleep(1.0)
+
+            with self.lock:
+                if getattr(self, "presepe_auto_seq", 0) != seq_id:
+                    return
+                self._set_presepe_shelly_power(False)
+                if getattr(self, "event_logger", None) is not None:
+                    self.event_logger.log_event("command", "Automazione Allarme", "Allarme Casa inserito 🚨 -> Shutdown Presepe completato e Presepe.shelly SPENTO 🔴")
+        except Exception as e:
+            print(f"[!] Errore _auto_presepe_shutdown_on_arm: {e}")
 
     def _force_vacation_cameras_on(self):
         """Assicura che le telecamere (TapoHome e Camera Corridoio su AllarmeIO Output 0) rimangano accese durante la Modalità Vacanza inviando i comandi su tutti i canali MQTT"""
@@ -337,7 +426,7 @@ class ParsersMixin:
             pass
 
         # Dispositivi Casa, Garage & Allarme (Shelly Gen2 RPC)
-        devices = ["Ricircolo.shelly", "TapoHome.shelly", "LuceCucina.shelly", "LedAndrea.shelly", "Allarme.shelly", "PowerMeterBox.shelly"]
+        devices = ["Ricircolo.shelly", "TapoHome.shelly", "LuceCucina.shelly", "LedAndrea.shelly", "Allarme.shelly", "PowerMeterBox.shelly", "Presepe.shelly"]
         for dev_id in devices:
             topic_rpc = f"{dev_id}/rpc"
             msg_payload = json.dumps({"id": 1, "src": topic_rpc, "method": "Switch.GetStatus", "params": {"id": 0}})
@@ -474,6 +563,16 @@ class ParsersMixin:
 
         # Ignora i messaggi di connettività LWT o comandi di servizio per evitare falsi stati di accensione relè
         if topic_lower.endswith("/online") or "/online/" in topic_lower or topic_lower.endswith("/announce") or topic_lower.endswith("/command"):
+            return None
+
+        # --- 0-bis. CONTROLLER PRESEPE 2026 (Presepe.home) ---
+        if topic_lower == "presepe.home/status":
+            self.presepe_online = payload.strip().lower()
+            return None
+        if topic_lower == "presepe.home/state":
+            if isinstance(json_data, dict):
+                self.presepe_state = json_data
+                self.presepe_state_ts = time.time()
             return None
 
         # --- 0. TERMOSTATO BTICINO / NETATMO E CLIMA DAIKIN ---

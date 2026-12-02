@@ -139,11 +139,88 @@ def wake_tv(device_id):
     threading.Thread(target=completa_accensione, args=(device_id,), daemon=True).start()
 
 # =========================================================
+
+PRESEPE_LED_ID = os.getenv("SINRIC_PRESEPE_LED_ID", "").strip()
+_last_presepe_sinric_cmd_ts = 0.0
+_last_presepe_reported = {}
+
+def _sync_presepe_state_to_sinric(data):
+    global client, _last_presepe_reported
+    if not PRESEPE_LED_ID or not client or not getattr(client, "event_handler", None):
+        return
+    conn = getattr(client, "connection", None)
+    if conn is None or not getattr(conn, "open", False):
+        return
+    if time.time() - _last_presepe_sinric_cmd_ts < 2.5:
+        return
+
+    from sinric import SinricProConstants
+    if "on" in data:
+        p_str = "On" if bool(data["on"]) else "Off"
+        if _last_presepe_reported.get("power") != p_str:
+            try:
+                client.event_handler.raise_event(
+                    PRESEPE_LED_ID, SinricProConstants.SET_POWER_STATE, {"state": p_str}
+                )
+                _last_presepe_reported["power"] = p_str
+                print(f"[Presepe Sync -> SinricPro] power={p_str}")
+            except Exception as e:
+                print(f"[Presepe Sync] Errore power: {e}")
+
+    if "brightness" in data and isinstance(data["brightness"], (int, float)):
+        bri_pct = max(1, min(100, round(float(data["brightness"]) * 100.0 / 255.0)))
+        if _last_presepe_reported.get("bri") != bri_pct:
+            try:
+                client.event_handler.raise_event(
+                    PRESEPE_LED_ID, SinricProConstants.SET_BRIGHTNESS, {"brightness": bri_pct}
+                )
+                _last_presepe_reported["bri"] = bri_pct
+                print(f"[Presepe Sync -> SinricPro] brightness={bri_pct}%")
+            except Exception as e:
+                print(f"[Presepe Sync] Errore brightness: {e}")
+
+    col = data.get("color")
+    if isinstance(col, dict) and all(k in col for k in ("r", "g", "b")):
+        rgb = (int(col["r"]), int(col["g"]), int(col["b"]))
+        if _last_presepe_reported.get("color") != rgb:
+            try:
+                client.event_handler.raise_event(
+                    PRESEPE_LED_ID, SinricProConstants.SET_COLOR, {"r": rgb[0], "g": rgb[1], "b": rgb[2]}
+                )
+                _last_presepe_reported["color"] = rgb
+                print(f"[Presepe Sync -> SinricPro] color=RGB{rgb}")
+            except Exception as e:
+                print(f"[Presepe Sync] Errore color: {e}")
+
+def _presepe_mqtt_pub(subtopic, payload):
+    global mqtt_client
+    if not mqtt_client:
+        print("[Presepe SinricPro] MQTT client non pronto.")
+        return False
+    topic = f"Presepe.home/{subtopic}" if subtopic else "Presepe.home"
+    msg = json.dumps(payload) if isinstance(payload, (dict, list)) else str(payload)
+    try:
+        mqtt_client.publish(topic, msg)
+        print(f"[Presepe SinricPro -> MQTT] {topic}: {msg}")
+        return True
+    except Exception as e:
+        print(f"[Presepe SinricPro] Errore MQTT: {e}")
+        return False
+
 # CALLBACKS SINRICPRO (ALEXA)
 # =========================================================
 
 def on_power_state(device_id, state):
     try:
+        if PRESEPE_LED_ID and device_id == PRESEPE_LED_ID:
+            is_on = state.lower() == "on" if isinstance(state, str) else bool(state)
+            global _last_presepe_sinric_cmd_ts
+            _last_presepe_sinric_cmd_ts = time.time()
+            _last_presepe_reported["power"] = "On" if is_on else "Off"
+            print(f"[Alexa SinricPro] Presepe LED power -> {state}")
+            _presepe_mqtt_pub("cmd/power", "ON" if is_on else "OFF")
+            return True, state
+
         tv_info = TVS.get(device_id)
         if not tv_info:
             print(f"[Errore] Device ID sconosciuto: {device_id}")
@@ -380,8 +457,62 @@ def on_range_value(device_id, range_value):
     """Callback per RangeController"""
     return True, range_value
 
+
+def on_presepe_set_brightness(device_id, brightness):
+    bri_pct = max(0, min(100, int(brightness)))
+    global _last_presepe_sinric_cmd_ts
+    _last_presepe_sinric_cmd_ts = time.time()
+    _last_presepe_reported["bri"] = bri_pct
+    print(f"[Alexa SinricPro] Presepe LED brightness -> {bri_pct}%")
+    if bri_pct == 0:
+        _presepe_mqtt_pub("cmd/power", "OFF")
+    else:
+        bri_255 = max(1, min(255, round(bri_pct * 255 / 100)))
+        _presepe_mqtt_pub("cmd", {"on": True, "brightness": bri_255})
+    return True, bri_pct
+
+def on_presepe_adjust_brightness(device_id, brightness):
+    return on_presepe_set_brightness(device_id, brightness)
+
+def on_presepe_set_color(device_id, r, g, b):
+    r_i, g_i, b_i = int(r), int(g), int(b)
+    global _last_presepe_sinric_cmd_ts
+    _last_presepe_sinric_cmd_ts = time.time()
+    _last_presepe_reported["color"] = (r_i, g_i, b_i)
+    print(f"[Alexa SinricPro] Presepe LED color -> RGB({r_i},{g_i},{b_i})")
+    _presepe_mqtt_pub("cmd", {"on": True, "color": {"r": r_i, "g": g_i, "b": b_i}})
+    return True
+
+def on_presepe_set_color_temp(device_id, color_temp):
+    kelvin = int(color_temp)
+    table = [
+        (2200, (220, 101, 24)),
+        (2700, (255, 168, 76)),
+        (4000, (255, 228, 196)),
+        (5500, (255, 248, 240)),
+        (7000, (220, 235, 255)),
+    ]
+    r_i, g_i, b_i = min(table, key=lambda item: abs(item[0] - kelvin))[1]
+    print(f"[Alexa SinricPro] Presepe LED colorTemp -> {kelvin}K RGB({r_i},{g_i},{b_i})")
+    _presepe_mqtt_pub("cmd", {"on": True, "color": {"r": r_i, "g": g_i, "b": b_i}})
+    return True
+
+def on_presepe_inc_color_temp(device_id, value):
+    on_presepe_set_color_temp(device_id, 5500)
+    return True, 5500
+
+def on_presepe_dec_color_temp(device_id, value):
+    on_presepe_set_color_temp(device_id, 2700)
+    return True, 2700
+
 callbacks = {
     'setPowerState': on_power_state,
+    'setBrightness': on_presepe_set_brightness,
+    'adjustBrightness': on_presepe_adjust_brightness,
+    'setColor': on_presepe_set_color,
+    'setColorTemperature': on_presepe_set_color_temp,
+    'increaseColorTemperature': on_presepe_inc_color_temp,
+    'decreaseColorTemperature': on_presepe_dec_color_temp,
     'setVolume': on_set_volume,
     'adjustVolume': on_adjust_volume,
     'setMute': on_set_mute,
@@ -402,10 +533,22 @@ def on_mqtt_connect(client, userdata, flags, rc):
         topic = f"domotica/{t_info['topic']}/command"
         client.subscribe(topic)
         print(f"[MQTT] In ascolto su: {topic}")
+    if PRESEPE_LED_ID:
+        client.subscribe("Presepe.home/state")
+        client.publish("Presepe.home/cmd/state", "")
+        print("[MQTT] In ascolto su: Presepe.home/state (sync SinricPro)")
 
 def on_mqtt_message(client, userdata, msg):
     payload = msg.payload.decode('utf-8').strip()
     topic = msg.topic
+    if topic == "Presepe.home/state":
+        try:
+            data = json.loads(payload)
+            if isinstance(data, dict):
+                _sync_presepe_state_to_sinric(data)
+        except Exception as e:
+            print(f"[Presepe Sync] Errore parsing state: {e}")
+        return
     print(f"[MQTT] Comando ricevuto su {topic}: {payload}")
     
     # Identifica quale TV chiamare
@@ -484,6 +627,9 @@ def main():
     if p_dev and p_dev not in sinric_devices:
         sinric_devices.append(p_dev)
         print(f"[SinricPro] Dispositivo monitoraggio potenza registrato: {p_dev}")
+    if PRESEPE_LED_ID and PRESEPE_LED_ID not in sinric_devices:
+        sinric_devices.append(PRESEPE_LED_ID)
+        print(f"[SinricPro] Dispositivo LED Presepe RGB registrato: {PRESEPE_LED_ID}")
 
     async def sinric_event_loop():
         from asyncio import sleep
@@ -517,7 +663,7 @@ def main():
                 sinric_devices,
                 callbacks,
                 event_callbacks=sinric_event_loop,
-                enable_log=False,
+                enable_log=True,
                 restore_states=False,
                 secret_key=APP_SECRET
             )

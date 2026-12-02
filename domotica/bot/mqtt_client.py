@@ -78,6 +78,10 @@ class MQTTDeviceTracker(ReportsMixin, NetworkMixin, AlertsMixin, ParsersMixin):
         self.gate_notify_delay = getattr(config, "GATE_OPEN_NOTIFY_DELAY", 5.0)
 
         self.termostato_data = None
+        self.presepe_state = None
+        self.presepe_state_ts = 0.0
+        self.presepe_online = None
+        self.presepe_auto_seq = 0
         self.termostato_schedule = None
         self.daikin_data = None
         self.bosch_data = None
@@ -274,8 +278,22 @@ class MQTTDeviceTracker(ReportsMixin, NetworkMixin, AlertsMixin, ParsersMixin):
 
 
             try:
+                # 0. Presepe (Shelly 1 Mini Gen3)
+                if device_key in ["Presepe", "Presepe.shelly", "presepe"]:
+                    is_on = (action == "on")
+                    topic = "Presepe.shelly/rpc"
+                    payload = json.dumps({
+                        "id": 1,
+                        "src": "Presepe.shelly/rpc",
+                        "method": "Switch.Set",
+                        "params": {"id": 0, "on": is_on}
+                    })
+                    self.client.publish(topic, payload)
+                    state_txt = "ACCESO 🟢" if is_on else "SPENTO 🔴"
+                    return True, f"Presepe (Shelly) impostato su **{state_txt}**"
+
                 # 1. Luce Cucina (Shelly)
-                if device_key == "LuceCucina":
+                elif device_key == "LuceCucina":
                     is_on = (action == "on")
                     topic = "LuceCucina.shelly/rpc"
                     payload = json.dumps({
