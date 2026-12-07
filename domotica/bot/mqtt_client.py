@@ -206,6 +206,8 @@ class MQTTDeviceTracker(ReportsMixin, NetworkMixin, AlertsMixin, ParsersMixin):
                         self._check_device_state_change("led_andrea", shelly_info["is_on"], "Led Andrea", "led_andrea")
                     elif "ricircolo" in s_id_lower:
                         self._check_device_state_change("ricircolo", shelly_info["is_on"], "Ricircolo Acqua", "ricircolo")
+                    elif "presepe" in s_id_lower:
+                        self._check_device_state_change("presepe_shelly", shelly_info["is_on"], "Presepe (Shelly)", "presepe_shelly")
                     elif "tapohome" in s_id_lower or "tapo" in s_id_lower:
                         self._check_device_state_change("camera_soggiorno", shelly_info["is_on"], "Camera Soggiorno", "camera_soggiorno")
                         # Se la telecamera viene spenta mentre è attiva la Modalità Vacanza, viene riaccesa automaticamente

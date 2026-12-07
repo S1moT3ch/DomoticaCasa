@@ -610,6 +610,29 @@ class ReportsMixin:
                 report.append("\n🌡️ *TEMPERATURE:*")
                 report.extend(temp_lines)
 
+            # --- Sottosezione Presepe (solo se ESP32 connesso via MQTT) ---
+            if getattr(self, "presepe_online", None) == "online" and isinstance(getattr(self, "presepe_state", None), dict):
+                ps = self.presepe_state
+                led_on = bool(ps.get("on", False))
+                led_txt = "🟢 **ACCESA**" if led_on else "🔴 **SPENTA**"
+                col_obj = ps.get("color")
+                col_hex = col_obj.get("hex", "--") if isinstance(col_obj, dict) else "--"
+                bri = ps.get("brightness", 0)
+                bri_pct = round(float(bri) * 100.0 / 255.0) if isinstance(bri, (int, float)) else 0
+                eff_obj = ps.get("effect")
+                eff_mode = eff_obj.get("mode", 0) if isinstance(eff_obj, dict) else 0
+                tw_obj = ps.get("twinkle")
+                tw_on = bool(tw_obj.get("enabled", False)) if isinstance(tw_obj, dict) else False
+                relays = ps.get("relays", [False, False, False])
+
+                report.append("\n🎄 *PRESEPE:*")
+                report.append(f"• *Striscia LED*: {led_txt} (`{col_hex}`, {bri_pct}%, Effetto `{eff_mode}`, Twinkle `{'ON' if tw_on else 'OFF'}`)")
+                r_parts = []
+                for idx in range(3):
+                    r_val = bool(relays[idx]) if isinstance(relays, list) and idx < len(relays) else False
+                    r_parts.append(f"R{idx+1} {'🟢' if r_val else '🔴'}")
+                report.append(f"• *Relè (1/2/3)*: {' | '.join(r_parts)}")
+
             report.append("")
 
 
@@ -809,7 +832,7 @@ class ReportsMixin:
                 if k not in matched_casa_ids
                 and k not in garage_shelly_excluded
                 and k not in em_casa_excluded
-                and k != "Allarme.shelly" and k != "AllarmeIO.shelly"
+                and k != "Allarme.shelly" and k != "AllarmeIO.shelly" and "presepe" not in k.lower()
             }
 
 
@@ -1221,6 +1244,7 @@ class ReportsMixin:
             ("⚡ *AllarmeIO (Sensori)*", "192.168.4.113", "casa"),
             ("📹 *TapoHomePlug*", "192.168.4.114", "casa"),
             ("💡 *Luce Cucina*", "192.168.4.115", "casa"),
+            ("🎄 *Presepe (ESP32)*", "192.168.4.151", "casa"),
             ("🚪 *Comandi Garage*", "192.168.3.131", "garage"),
             ("⚡ *PowerMeterBox*", "192.168.3.132", "garage"),
             ("🛋️ *Camera Soggiorno*", "192.168.4.160", "cams"),

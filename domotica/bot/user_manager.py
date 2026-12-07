@@ -30,6 +30,8 @@ NOTIFICATION_CATEGORIES = {
     "led_andrea": "💡 Led Andrea",
     "ricircolo": "💧 Ricircolo Acqua",
     "tapo_camera": "📹 Telecamera Casa",
+    "presepe_shelly": "🎄 Presepe (Shelly)",
+    "presepe": "🎄 Presepe ESP32 (LED, Effetti & Relè)",
 
     # Clima & Termostato (Default: Disattive)
     "daikin": "❄️ Clima Daikin",
@@ -61,6 +63,8 @@ DEFAULT_NOTIFICATIONS = {
     "led_andrea": False,
     "ricircolo": False,
     "tapo_camera": False,
+    "presepe_shelly": False,
+    "presepe": False,
     "daikin": False,
     "bticino": False,
     "bosch": False

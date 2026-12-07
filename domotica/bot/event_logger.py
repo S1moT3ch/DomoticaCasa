@@ -991,6 +991,7 @@ class EventLogger:
             "azione": ["command"],
             "system": ["system"],
             "sistema": ["system"],
+            "presepe": ["presepe", "presepe_shelly"],
         }
         q = (query_str or "").strip().lower()
         if not q or q in ["all", "tutti", "tutto"]:
@@ -1207,9 +1208,184 @@ class EventLogger:
 
         return list(reversed(grouped))
 
+
+    PRESEPE_EFFECT_NAMES = {
+        0: "Fisso",
+        1: "Colori per segmento",
+        2: "Salita",
+        3: "Discesa",
+        4: "Rimbalzo",
+        5: "Alternati",
+        6: "Arcobaleno segmenti",
+        7: "Luci Natale su colore",
+        8: "Albero di Natale",
+        9: "Fade In Fade Out",
+        10: "Luci alternate",
+        11: "Inseguimento",
+        12: "Onda morbida",
+        13: "Accensione LED uno ad uno",
+        14: "Segmenti casuali",
+        15: "Sequenza Custom",
+    }
+
+    PRESEPE_EFFECT_SHORT = {
+        0: "Fisso",
+        1: "Segmenti",
+        2: "Salita",
+        3: "Discesa",
+        4: "Rimbalzo",
+        5: "Alternati",
+        6: "Arcobaleno",
+        7: "LuciNatale",
+        8: "AlberoNat.",
+        9: "Respiro",
+        10: "Luci Alt.",
+        11: "Chase",
+        12: "Onda",
+        13: "Uno ad uno",
+        14: "Flash",
+        15: "Seq.Custom",
+    }
+
+    PRESEPE_COLOR_PALETTE = [
+        ("Arancio Caldo", (220, 101, 24)),
+        ("Rosso", (255, 0, 0)),
+        ("Verde", (0, 255, 0)),
+        ("Blu", (0, 0, 255)),
+        ("Bianco", (255, 255, 255)),
+        ("Bianco Caldo", (255, 168, 76)),
+        ("Bianco Neutro", (255, 228, 196)),
+        ("Bianco Freddo", (220, 235, 255)),
+        ("Giallo / Oro", (255, 200, 0)),
+        ("Arancione", (255, 128, 0)),
+        ("Viola", (128, 0, 255)),
+        ("Magenta / Rosa", (255, 0, 255)),
+        ("Ciano", (0, 255, 255)),
+    ]
+
+    def _presepe_color_name(self, hex_or_rgb):
+        try:
+            if isinstance(hex_or_rgb, str):
+                h = hex_or_rgb.strip().lstrip("#")
+                if len(h) == 6:
+                    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+                else:
+                    return hex_or_rgb
+            elif isinstance(hex_or_rgb, dict):
+                r = int(hex_or_rgb.get("r", 0))
+                g = int(hex_or_rgb.get("g", 0))
+                b = int(hex_or_rgb.get("b", 0))
+                hex_or_rgb = f"#{r:02X}{g:02X}{b:02X}"
+            else:
+                return str(hex_or_rgb)
+
+            best_name = None
+            best_dist = 10**9
+            for cname, (cr, cg, cb) in self.PRESEPE_COLOR_PALETTE:
+                dist = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+                if dist < best_dist:
+                    best_dist = dist
+                    best_name = cname
+            if best_dist <= 4500 and best_name:
+                return f"{best_name} ({hex_or_rgb.upper()})"
+            return hex_or_rgb.upper()
+        except Exception:
+            return str(hex_or_rgb)
+
+    def _format_presepe_status(self, d, for_table=False):
+        import json, re
+        d_str = (d or "").strip()
+        if "ONLINE" in d_str.upper():
+            return "ONLINE ✅" if for_table else "✅ ONLINE"
+        if "OFFLINE" in d_str.upper():
+            return "OFFLINE ⚠️" if for_table else "⚠️ OFFLINE"
+
+        # 1. Parsing comandi MQTT (es. "Comando cmd: {...}", "Comando cmd/power: ON", ecc.)
+        if d_str.lower().startswith("comando cmd"):
+            if "cmd/shutdown" in d_str.lower():
+                return "Shutdown" if for_table else "🛑 Shutdown Animato"
+            if "cmd/save" in d_str.lower():
+                return "Salva NVS" if for_table else "💾 Salvataggio NVS"
+            if "cmd/power:" in d_str.lower():
+                val_p = d_str.split(":", 1)[1].strip().upper()
+                is_on = ("ON" in val_p or "TRUE" in val_p or val_p == "1")
+                return ("LED ON 🟢" if is_on else "LED OFF 🔴") if for_table else ("💡 LED ACCESO 🟢" if is_on else "💡 LED SPENTO 🔴")
+
+            # Estrai JSON se presente
+            m_json = re.search(r"(\{.*\})", d_str)
+            if m_json:
+                try:
+                    j = json.loads(m_json.group(1))
+                    if isinstance(j, dict):
+                        parts = []
+                        if "effect" in j and isinstance(j["effect"], dict) and "mode" in j["effect"]:
+                            m_id = int(j["effect"]["mode"])
+                            e_name = self.PRESEPE_EFFECT_NAMES.get(m_id, f"Effetto {m_id}")
+                            e_short = self.PRESEPE_EFFECT_SHORT.get(m_id, e_name[:10])
+                            parts.append(e_short if for_table else f"✨ Effetto: {e_name}")
+                        elif "mode" in j:
+                            m_id = int(j["mode"])
+                            e_name = self.PRESEPE_EFFECT_NAMES.get(m_id, f"Effetto {m_id}")
+                            e_short = self.PRESEPE_EFFECT_SHORT.get(m_id, e_name[:10])
+                            parts.append(e_short if for_table else f"✨ Effetto: {e_name}")
+                        if "color" in j:
+                            c_label = self._presepe_color_name(j["color"])
+                            c_short = c_label.split(" (")[0].replace("Arancio Caldo", "Arancio C.").replace("Bianco Caldo", "Bianco C.").replace("Bianco Neutro", "Bianco N.").replace("Bianco Freddo", "Bianco F.").replace("Giallo / Oro", "Giallo/Oro").replace("Magenta / Rosa", "Magenta")
+                            parts.append(c_short if for_table else f"🎨 Colore: {c_label}")
+                        if "brightness" in j:
+                            bri_pct = max(1, min(100, round(float(j["brightness"]) * 100.0 / 255.0)))
+                            parts.append(f"Lum {bri_pct}%" if for_table else f"🔆 Luminosità {bri_pct}%")
+                        if "twinkle" in j and isinstance(j["twinkle"], dict) and "enabled" in j["twinkle"]:
+                            tw_s = "ON" if j["twinkle"]["enabled"] else "OFF"
+                            parts.append(f"Tw {tw_s}" if for_table else f"✨ Twinkle {tw_s}")
+                        elif "cmd/twinkle" in d_str.lower() and "enabled" in j:
+                            tw_s = "ON" if j["enabled"] else "OFF"
+                            sv = " (Salva)" if j.get("save") else ""
+                            parts.append(f"Tw {tw_s}" if for_table else f"✨ Twinkle {tw_s}{sv}")
+                        if "ch" in j and "state" in j:
+                            ch_n = int(j["ch"]) + 1
+                            st_s = "ON 🟢" if j["state"] else "OFF 🔴"
+                            parts.append(f"R{ch_n} {st_s}" if for_table else f"🔌 Relè {ch_n} {st_s}")
+                        if "relays" in j and isinstance(j["relays"], list):
+                            r_on = all(bool(x) for x in j["relays"])
+                            parts.append(("Relè ON" if r_on else "Relè OFF") if for_table else ("🔌 Tutti Relè ON 🟢" if r_on else "🔌 Tutti Relè OFF 🔴"))
+                        if not parts and "on" in j:
+                            is_on = bool(j["on"])
+                            parts.append(("LED ON 🟢" if is_on else "LED OFF 🔴") if for_table else ("💡 LED ACCESO 🟢" if is_on else "💡 LED SPENTO 🔴"))
+                        if parts:
+                            joined = " | ".join(parts)
+                            return joined[:10] if for_table else joined
+                except Exception:
+                    pass
+
+        # 2. Parsing aggiornamenti di stato ("Colore #...", "Effetto X->Y", "Relè X ...", ecc.)
+        if "Stato iniziale" in d_str:
+            return "Init ✅" if for_table else d_str.replace("Stato iniziale ", "🟢 ")
+
+        segments = [seg.strip() for seg in d_str.split("|")]
+        formatted = []
+        for seg in segments:
+            m_col = re.match(r"Colore\s+(#[0-9A-Fa-f]{6})", seg, re.I)
+            if m_col:
+                c_label = self._presepe_color_name(m_col.group(1))
+                c_short = c_label.split(" (")[0].replace("Arancio Caldo", "Arancio C.").replace("Bianco Caldo", "Bianco C.").replace("Bianco Neutro", "Bianco N.").replace("Bianco Freddo", "Bianco F.").replace("Giallo / Oro", "Giallo/Oro").replace("Magenta / Rosa", "Magenta")
+                formatted.append(c_short if for_table else f"🎨 Colore: {c_label}")
+                continue
+            m_eff = re.match(r"Effetto\s+(?:\d+\s*->\s*)?(\d+)", seg, re.I)
+            if m_eff:
+                m_id = int(m_eff.group(1))
+                e_name = self.PRESEPE_EFFECT_NAMES.get(m_id, f"Effetto {m_id}")
+                e_short = self.PRESEPE_EFFECT_SHORT.get(m_id, e_name[:10])
+                formatted.append(e_short if for_table else f"✨ Effetto: {e_name}")
+                continue
+            formatted.append(seg)
+
+        res = " | ".join(formatted)
+        return res[:10] if for_table else res
+
     def format_logs_for_telegram(self, limit=10, category=None, page=0, view_mode="table"):
         """Formatta i log per Telegram: in tabella monospazio compatta (ottimizzata mobile, max 30-31 car.) o elenco esteso"""
-        import re
+        import json, re
         page = max(0, int(page))
         offset = page * limit
         logs = self.get_recent_logs(limit=limit, category=category, offset=offset)
@@ -1291,6 +1467,8 @@ class EventLogger:
                 'Rete Elettrica': ('⚡', 'Rete Elett.', 'Rete Elettrica'),
                 'ServerRemoto': ('☁️', 'Serv.Remoto', 'Server Remoto'),
                 'Server Remoto': ('☁️', 'Serv.Remoto', 'Server Remoto'),
+                'Presepe (Shelly)': ('🎄', 'Presepe Sh.', 'Presepe (Shelly)'),
+                'Presepe': ('🎄', 'Presepe', 'Presepe ESP32'),
             }
             for k, (ic, short_n, full_n) in name_map.items():
                 if k.lower() in d_raw.lower():
@@ -1301,6 +1479,9 @@ class EventLogger:
             d = (det or "").strip()
             cat_lower = (cat or "").lower()
             d_up = d.upper()
+
+            if cat_lower == "presepe" or dev.strip().lower() == "presepe":
+                return self._format_presepe_status(d, for_table=for_table)
             
             # 0. Gestione Comandi Utente (Sintetici e chiari con emoji)
             if cat_lower == "command" or 'comando' in d.lower() or 'cmd:' in d.lower():

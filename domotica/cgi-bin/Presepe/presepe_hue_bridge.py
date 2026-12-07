@@ -83,6 +83,8 @@ esp_state = {
     "ct": 370,
     "relays": [False, False, False],
     "effect_mode": 0,
+    "twinkle": False,
+    "palette_first": "#DC6518",
 }
 
 # Definizione luci virtuali esposte ad Alexa (Hue + WeMo fallback)
@@ -108,6 +110,8 @@ VIRTUAL_LIGHTS = {
     "19": {"name": "Onda morbida", "role": "effect_12", "color": False, "uid": "00:17:88:01:00:26:01:13-0b", "wemo_port": 52019},
     "20": {"name": "Accensione LED uno ad uno", "role": "effect_13", "color": False, "uid": "00:17:88:01:00:26:01:14-0b", "wemo_port": 52020},
     "21": {"name": "Segmenti casuali", "role": "effect_14", "color": False, "uid": "00:17:88:01:00:26:01:15-0b", "wemo_port": 52021},
+    "22": {"name": "Twinkle", "role": "twinkle", "color": False, "uid": "00:17:88:01:00:26:01:16-0b", "wemo_port": 52022},
+    "23": {"name": "Salva Twinkle", "role": "save_twinkle", "color": False, "uid": "00:17:88:01:00:26:01:17-0b", "wemo_port": 52023},
 }
 
 
@@ -224,6 +228,14 @@ def on_mqtt_message(client, userdata, msg):
                     eff = data.get("effect")
                     if isinstance(eff, dict) and "mode" in eff:
                         esp_state["effect_mode"] = int(eff["mode"])
+                    tw = data.get("twinkle")
+                    if isinstance(tw, dict) and "enabled" in tw:
+                        esp_state["twinkle"] = bool(tw["enabled"])
+                    pal = data.get("palette")
+                    if isinstance(pal, str) and pal.strip():
+                        first_c = pal.split(",")[0].strip()
+                        if first_c.startswith("#"):
+                            esp_state["palette_first"] = first_c
                 _sync_led_to_sinric(data)
         except Exception as e:
             print(f"[MQTT] Errore parsing state: {e}")
@@ -315,6 +327,13 @@ def build_light_json(light_id):
             is_on = esp_state["led_on"] and (esp_state["effect_mode"] == m)
             bri_hue = 254 if is_on else 1
             hue, sat, ct = 0, 0, 370
+        elif role == "twinkle":
+            is_on = esp_state["twinkle"]
+            bri_hue = 254 if is_on else 1
+            hue, sat, ct = 0, 0, 370
+        elif role == "save_twinkle":
+            is_on = False
+            bri_hue, hue, sat, ct = 1, 0, 0, 370
         else:
             is_on = False
             bri_hue, hue, sat, ct = 1, 0, 0, 370
@@ -482,7 +501,11 @@ def apply_light_state(light_id, req_data):
                 with state_lock:
                     esp_state["led_on"] = True
                     esp_state["effect_mode"] = m
-                mqtt_publish("cmd", {"on": True, "effect": {"mode": m}})
+                    first_c = esp_state.get("palette_first", "#DC6518")
+                if m == 0:
+                    mqtt_publish("cmd", {"on": True, "effect": {"mode": 0}, "color": first_c})
+                else:
+                    mqtt_publish("cmd", {"on": True, "effect": {"mode": m}})
             else:
                 if m == 0:
                     with state_lock:
@@ -492,6 +515,28 @@ def apply_light_state(light_id, req_data):
                     with state_lock:
                         esp_state["effect_mode"] = 0
                     mqtt_publish("cmd", {"effect": {"mode": 0}})
+            responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
+
+    elif role == "twinkle":
+        if "on" in req_data:
+            on_val = bool(req_data["on"])
+            with state_lock:
+                esp_state["twinkle"] = on_val
+                if on_val:
+                    esp_state["led_on"] = True
+            if on_val:
+                mqtt_publish("cmd", {"on": True, "twinkle": {"enabled": True}})
+            else:
+                mqtt_publish("cmd/twinkle", {"enabled": False})
+            responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
+
+    elif role == "save_twinkle":
+        if "on" in req_data:
+            on_val = bool(req_data["on"])
+            if on_val:
+                with state_lock:
+                    cur_tw = bool(esp_state.get("twinkle", False))
+                mqtt_publish("cmd/twinkle", {"enabled": cur_tw, "save": True})
             responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
 
     return responses
@@ -658,6 +703,10 @@ def _get_light_is_on(light_id):
             return esp_state["led_on"] and (esp_state["effect_mode"] == 15)
         if role.startswith("effect_"):
             return esp_state["led_on"] and (esp_state["effect_mode"] == int(role.split("_")[1]))
+        if role == "twinkle":
+            return esp_state["twinkle"]
+        if role == "save_twinkle":
+            return False
     return False
 
 
@@ -951,7 +1000,7 @@ def main():
     print("=" * 60)
 
     start_mqtt()
-    threading.Thread(target=run_sinric_led_loop, daemon=True, name="SinricLEDThread").start()
+    # SinricPro unificato in samsung_tv_manager.py per evitare conflitto doppia sessione APP_KEY
 
     for lid, meta in VIRTUAL_LIGHTS.items():
         w_srv = ThreadingHTTPServer((HUE_HOST_IP, meta["wemo_port"]), make_wemo_handler(lid))

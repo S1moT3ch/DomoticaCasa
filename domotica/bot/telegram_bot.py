@@ -273,6 +273,10 @@ class TelegramBot:
             [
                 {"text": "🔥 Boost Termostato 30m", "callback_data": "cmd_ask:Bticino:boost_30:Termostato BTicino (Boost 30m)"},
                 {"text": "📅 Termostato Auto", "callback_data": "cmd_ask:Bticino:auto:Termostato BTicino (Auto)"}
+            ],
+            [
+                {"text": "🎄 Accendi Presepe", "callback_data": "cmd_ask:Presepe:on:Presepe (Accendi)"},
+                {"text": "🎄 Spegni Presepe", "callback_data": "cmd_ask:Presepe:off:Presepe (Spegni)"}
             ]
         ]
         return {"inline_keyboard": keyboard}
@@ -565,6 +569,7 @@ class TelegramBot:
             ("💡 Luci", "luci"),
             ("💧 Ricircolo", "ricircolo"),
             ("⚡ Blackout", "power"),
+            ("🎄 Presepe", "presepe"),
             ("🤖 Comandi", "command")
         ]
         keyboard = []

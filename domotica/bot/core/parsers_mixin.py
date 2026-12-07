@@ -567,12 +567,69 @@ class ParsersMixin:
 
         # --- 0-bis. CONTROLLER PRESEPE 2026 (Presepe.home) ---
         if topic_lower == "presepe.home/status":
-            self.presepe_online = payload.strip().lower()
+            new_onl = payload.strip().lower()
+            old_onl = getattr(self, "presepe_online", None)
+            self.presepe_online = new_onl
+            if old_onl is not None and old_onl != new_onl:
+                st_str = "ONLINE 🟢" if new_onl == "online" else "OFFLINE 🔴"
+                if hasattr(self, "event_logger") and self.event_logger:
+                    self.event_logger.log_event("presepe", "Presepe", f"Controller ESP32 {st_str}")
+                if self.notification_callback:
+                    msg_p = f"🎄 *NOTIFICA PRESEPE ESP32*\n\nIl controller Presepe è ora **{st_str}**."
+                    self.notification_callback("presepe", msg_p)
+            return None
+        if topic_lower.startswith("presepe.home/cmd"):
+            # Logghiamo qui solo i comandi speciali (shutdown / save) che non hanno un campo dedicato in /state;
+            # tutti gli altri cambi (LED, colore, effetto, twinkle, relè) vengono loggati una sola volta su Presepe.home/state.
+            is_special = (
+                topic_lower in ("presepe.home/cmd/shutdown", "presepe.home/cmd/save")
+                or (isinstance(json_data, dict) and (json_data.get("save") or json_data.get("shutdown")))
+            )
+            if is_special and hasattr(self, "event_logger") and self.event_logger:
+                sub = topic.split("Presepe.home/", 1)[-1] if "Presepe.home/" in topic else topic
+                p_short = (payload or "(vuoto)")[:120]
+                self.event_logger.log_event("presepe", "Presepe", f"Comando {sub}: {p_short}")
             return None
         if topic_lower == "presepe.home/state":
             if isinstance(json_data, dict):
+                prev = getattr(self, "presepe_state", None)
                 self.presepe_state = json_data
                 self.presepe_state_ts = time.time()
+                if hasattr(self, "event_logger") and self.event_logger:
+                    changes = []
+                    new_on = bool(json_data.get("on", False))
+                    new_eff = json_data.get("effect", {}).get("mode", 0) if isinstance(json_data.get("effect"), dict) else 0
+                    new_tw = bool(json_data.get("twinkle", {}).get("enabled", False)) if isinstance(json_data.get("twinkle"), dict) else False
+                    new_col = json_data.get("color", {}).get("hex", "") if isinstance(json_data.get("color"), dict) else ""
+                    new_rel = json_data.get("relays", [False, False, False])
+                    if not isinstance(prev, dict):
+                        rel_str = " ".join([f"R{i+1}:{'ON' if bool(new_rel[i]) else 'OFF'}" for i in range(min(3, len(new_rel)))])
+                        changes.append(f"Stato iniziale LED={'ON' if new_on else 'OFF'} {new_col} Eff={new_eff} Tw={'ON' if new_tw else 'OFF'} | {rel_str}")
+                    else:
+                        if bool(prev.get("on", False)) != new_on:
+                            changes.append(f"LED {'ACCESO 🟢' if new_on else 'SPENTO 🔴'}")
+                        old_eff = prev.get("effect", {}).get("mode", 0) if isinstance(prev.get("effect"), dict) else 0
+                        if old_eff != new_eff:
+                            changes.append(f"Effetto {old_eff}->{new_eff}")
+                        old_tw = bool(prev.get("twinkle", {}).get("enabled", False)) if isinstance(prev.get("twinkle"), dict) else False
+                        if old_tw != new_tw:
+                            changes.append(f"Twinkle {'ON' if new_tw else 'OFF'}")
+                        old_col = prev.get("color", {}).get("hex", "") if isinstance(prev.get("color"), dict) else ""
+                        if old_col != new_col and new_col:
+                            changes.append(f"Colore {new_col}")
+                        old_rel = prev.get("relays", [False, False, False])
+                        for i in range(min(3, len(new_rel))):
+                            o_r = bool(old_rel[i]) if i < len(old_rel) else None
+                            n_r = bool(new_rel[i])
+                            if o_r != n_r:
+                                changes.append(f"Relè {i+1} {'ON 🟢' if n_r else 'OFF 🔴'}")
+                    if changes:
+                        summary_str = " | ".join(changes)
+                        self.event_logger.log_event("presepe", "Presepe", summary_str)
+                        if isinstance(prev, dict) and self.notification_callback:
+                            pretty_str = self.event_logger._format_presepe_status(summary_str, for_table=False)
+                            msg_p = f"🎄 *NOTIFICA PRESEPE ESP32*\n\nAggiornamento stato:\n• {pretty_str}"
+                            self.notification_callback("presepe", msg_p)
             return None
 
         # --- 0. TERMOSTATO BTICINO / NETATMO E CLIMA DAIKIN ---
