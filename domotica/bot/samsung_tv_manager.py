@@ -192,6 +192,36 @@ def _sync_presepe_state_to_sinric(data):
             except Exception as e:
                 print(f"[Presepe Sync] Errore color: {e}")
 
+_presepe_esp_online = True
+
+def _ensure_presepe_shelly_on():
+    global mqtt_client
+    if not mqtt_client:
+        return False
+    try:
+        rpc = json.dumps({"id": 1, "method": "Switch.Set", "params": {"id": 0, "on": True}})
+        mqtt_client.publish("Presepe.shelly/rpc", rpc)
+        print("[Alexa SinricPro -> Shelly] Presepe.shelly/rpc Switch.Set on=True")
+        return True
+    except Exception as e:
+        print(f"[Alexa SinricPro -> Shelly] Errore: {e}")
+        return False
+
+def _presepe_mqtt_pub_after_shelly(subtopic, payload):
+    _ensure_presepe_shelly_on()
+    if _presepe_esp_online:
+        return _presepe_mqtt_pub(subtopic, payload)
+    def _wait_pub():
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if _presepe_esp_online:
+                break
+            time.sleep(0.25)
+        time.sleep(0.3)
+        _presepe_mqtt_pub(subtopic, payload)
+    threading.Thread(target=_wait_pub, daemon=True).start()
+    return True
+
 def _presepe_mqtt_pub(subtopic, payload):
     global mqtt_client
     if not mqtt_client:
@@ -218,7 +248,10 @@ def on_power_state(device_id, state):
             _last_presepe_sinric_cmd_ts = time.time()
             _last_presepe_reported["power"] = "On" if is_on else "Off"
             print(f"[Alexa SinricPro] Presepe LED power -> {state}")
-            _presepe_mqtt_pub("cmd/power", "ON" if is_on else "OFF")
+            if is_on:
+                _presepe_mqtt_pub_after_shelly("cmd/power", "ON")
+            else:
+                _presepe_mqtt_pub("cmd/power", "OFF")
             return True, state
 
         tv_info = TVS.get(device_id)
@@ -535,13 +568,19 @@ def on_mqtt_connect(client, userdata, flags, rc):
         print(f"[MQTT] In ascolto su: {topic}")
     if PRESEPE_LED_ID:
         client.subscribe("Presepe.home/state")
+        client.subscribe("Presepe.home/status")
         client.publish("Presepe.home/cmd/state", "")
         print("[MQTT] In ascolto su: Presepe.home/state (sync SinricPro)")
 
 def on_mqtt_message(client, userdata, msg):
     payload = msg.payload.decode('utf-8').strip()
     topic = msg.topic
+    if topic == "Presepe.home/status":
+        global _presepe_esp_online
+        _presepe_esp_online = (payload.lower() == "online")
+        return
     if topic == "Presepe.home/state":
+        _presepe_esp_online = True
         try:
             data = json.loads(payload)
             if isinstance(data, dict):

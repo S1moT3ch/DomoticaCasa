@@ -85,6 +85,7 @@ esp_state = {
     "effect_mode": 0,
     "twinkle": False,
     "palette_first": "#DC6518",
+    "shelly_on": None,
 }
 
 # Definizione luci virtuali esposte ad Alexa (Hue + WeMo fallback)
@@ -112,6 +113,7 @@ VIRTUAL_LIGHTS = {
     "21": {"name": "Segmenti casuali", "role": "effect_14", "color": False, "uid": "00:17:88:01:00:26:01:15-0b", "wemo_port": 52021},
     "22": {"name": "Twinkle", "role": "twinkle", "color": False, "uid": "00:17:88:01:00:26:01:16-0b", "wemo_port": 52022},
     "23": {"name": "Salva Twinkle", "role": "save_twinkle", "color": False, "uid": "00:17:88:01:00:26:01:17-0b", "wemo_port": 52023},
+    "24": {"name": "Presepe", "role": "presepe_smart", "color": False, "uid": "00:17:88:01:00:26:01:18-0b", "wemo_port": 52024},
 }
 
 
@@ -173,6 +175,39 @@ def ct_mireds_to_rgb(ct):
 
 
 # --- MQTT ---
+def ensure_presepe_shelly_on():
+    global mqtt_client
+    if mqtt_client is None:
+        return False
+    try:
+        rpc = json.dumps({"id": 1, "method": "Switch.Set", "params": {"id": 0, "on": True}})
+        info = mqtt_client.publish("Presepe.shelly/rpc", rpc)
+        print(f"[Alexa -> Shelly] Presepe.shelly/rpc Switch.Set on=True (rc={info.rc})")
+        return True
+    except Exception as e:
+        print(f"[Alexa -> Shelly] Errore invio su Presepe.shelly/rpc: {e}")
+        return False
+
+
+def mqtt_publish_after_shelly(subtopic, payload):
+    ensure_presepe_shelly_on()
+    with state_lock:
+        is_online = esp_state.get("online", True)
+    if is_online:
+        return mqtt_publish(subtopic, payload)
+    def _wait_and_pub():
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            with state_lock:
+                if esp_state.get("online", False):
+                    break
+            time.sleep(0.25)
+        time.sleep(0.3)
+        mqtt_publish(subtopic, payload)
+    threading.Thread(target=_wait_and_pub, daemon=True).start()
+    return True
+
+
 def mqtt_publish(subtopic, payload):
     global mqtt_client
     if mqtt_client is None:
@@ -194,7 +229,10 @@ def on_mqtt_connect(client, userdata, flags, rc, properties=None):
         print(f"[MQTT] Connesso a {MQTT_BROKER}:{MQTT_PORT}")
         client.subscribe(f"{BASE_TOPIC}/state")
         client.subscribe(f"{BASE_TOPIC}/status")
+        client.subscribe("Presepe.shelly/status/switch:0")
+        client.subscribe("presepe_hue_bridge/rpc")
         client.publish(f"{BASE_TOPIC}/cmd/state", "")
+        client.publish("Presepe.shelly/rpc", json.dumps({"id": 99, "src": "presepe_hue_bridge", "method": "Switch.GetStatus", "params": {"id": 0}}))
     else:
         print(f"[MQTT] Connessione fallita: rc={rc}")
 
@@ -202,11 +240,36 @@ def on_mqtt_connect(client, userdata, flags, rc, properties=None):
 def on_mqtt_message(client, userdata, msg):
     topic = msg.topic
     payload = msg.payload.decode("utf-8", errors="ignore").strip()
+    if topic == "Presepe.shelly/status/switch:0":
+        try:
+            sdata = json.loads(payload)
+            if isinstance(sdata, dict) and "output" in sdata:
+                with state_lock:
+                    esp_state["shelly_on"] = bool(sdata["output"])
+                print(f"[Shelly] Presepe.shelly output = {esp_state['shelly_on']}")
+        except Exception:
+            pass
+        return
+    if topic == "presepe_hue_bridge/rpc":
+        try:
+            rdata = json.loads(payload)
+            res = rdata.get("result") if isinstance(rdata, dict) else None
+            if isinstance(res, dict) and "output" in res:
+                with state_lock:
+                    esp_state["shelly_on"] = bool(res["output"])
+                print(f"[Shelly RPC] Presepe.shelly output = {esp_state['shelly_on']}")
+        except Exception:
+            pass
+        return
     if topic == f"{BASE_TOPIC}/status":
         print(f"[ESP32] status = {payload}")
+        with state_lock:
+            esp_state["online"] = (payload.lower() == "online")
         if payload.lower() == "online":
             client.publish(f"{BASE_TOPIC}/cmd/state", "")
     elif topic == f"{BASE_TOPIC}/state":
+        with state_lock:
+            esp_state["online"] = True
         try:
             data = json.loads(payload)
             if isinstance(data, dict):
@@ -314,7 +377,7 @@ def build_light_json(light_id):
             is_on = esp_state["relays"][ch]
             bri_hue = 254 if is_on else 1
             hue, sat, ct = 0, 0, 370
-        elif role == "all":
+        elif role in ("all", "presepe_smart"):
             is_on = esp_state["led_on"] or any(esp_state["relays"])
             bri_hue = 254 if is_on else 1
             hue, sat, ct = 0, 0, 370
@@ -456,7 +519,10 @@ def apply_light_state(light_id, req_data):
                 responses.append({"success": {f"/lights/{light_id}/state/ct": ct}})
 
         if cmd_payload:
-            mqtt_publish("cmd", cmd_payload)
+            if cmd_payload.get("on") is True:
+                mqtt_publish_after_shelly("cmd", cmd_payload)
+            else:
+                mqtt_publish("cmd", cmd_payload)
 
     elif role.startswith("relay_"):
         ch = int(role.split("_")[1])
@@ -464,15 +530,47 @@ def apply_light_state(light_id, req_data):
             on_val = bool(req_data["on"])
             with state_lock:
                 esp_state["relays"][ch] = on_val
-            mqtt_publish("cmd/relay", {"ch": ch, "state": on_val})
+            if on_val:
+                mqtt_publish_after_shelly("cmd/relay", {"ch": ch, "state": on_val})
+            else:
+                mqtt_publish("cmd/relay", {"ch": ch, "state": on_val})
             responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
         elif "bri" in req_data:
             bri_hue = int(req_data["bri"])
             on_val = bri_hue > 0
             with state_lock:
                 esp_state["relays"][ch] = on_val
-            mqtt_publish("cmd/relay", {"ch": ch, "state": on_val})
+            if on_val:
+                mqtt_publish_after_shelly("cmd/relay", {"ch": ch, "state": on_val})
+            else:
+                mqtt_publish("cmd/relay", {"ch": ch, "state": on_val})
             responses.append({"success": {f"/lights/{light_id}/state/bri": bri_hue}})
+
+    elif role == "presepe_smart":
+        if "on" in req_data:
+            on_val = bool(req_data["on"])
+            if on_val:
+                with state_lock:
+                    shelly_is_on = esp_state.get("shelly_on")
+                    if shelly_is_on is None:
+                        shelly_is_on = esp_state.get("online", False)
+                if not shelly_is_on:
+                    ensure_presepe_shelly_on()
+                    with state_lock:
+                        esp_state["shelly_on"] = True
+                    print("[Alexa -> Presepe] Presepe.shelly era SPENTO -> acceso solo Presepe.shelly.")
+                else:
+                    with state_lock:
+                        esp_state["led_on"] = True
+                        esp_state["relays"] = [True, True, True]
+                    mqtt_publish("cmd", {"on": True, "relays": [True, True, True]})
+                    print("[Alexa -> Presepe] Presepe.shelly gia ACCESO -> inviato ON a LED e 3 rele.")
+            else:
+                with state_lock:
+                    esp_state["led_on"] = False
+                    esp_state["relays"] = [False, False, False]
+                mqtt_publish("cmd", {"on": False, "relays": [False, False, False]})
+            responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
 
     elif role == "all":
         if "on" in req_data:
@@ -480,7 +578,10 @@ def apply_light_state(light_id, req_data):
             with state_lock:
                 esp_state["led_on"] = on_val
                 esp_state["relays"] = [on_val, on_val, on_val]
-            mqtt_publish("cmd", {"on": on_val, "relays": [on_val, on_val, on_val]})
+            if on_val:
+                mqtt_publish_after_shelly("cmd", {"on": on_val, "relays": [on_val, on_val, on_val]})
+            else:
+                mqtt_publish("cmd", {"on": on_val, "relays": [on_val, on_val, on_val]})
             responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
 
     elif role == "custom":
@@ -490,7 +591,10 @@ def apply_light_state(light_id, req_data):
             with state_lock:
                 esp_state["led_on"] = on_val
                 esp_state["effect_mode"] = mode
-            mqtt_publish("cmd", {"on": on_val, "effect": {"mode": mode}})
+            if on_val:
+                mqtt_publish_after_shelly("cmd", {"on": on_val, "effect": {"mode": mode}})
+            else:
+                mqtt_publish("cmd", {"on": on_val, "effect": {"mode": mode}})
             responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
 
     elif role.startswith("effect_"):
@@ -503,9 +607,9 @@ def apply_light_state(light_id, req_data):
                     esp_state["effect_mode"] = m
                     first_c = esp_state.get("palette_first", "#DC6518")
                 if m == 0:
-                    mqtt_publish("cmd", {"on": True, "effect": {"mode": 0}, "color": first_c})
+                    mqtt_publish_after_shelly("cmd", {"on": True, "effect": {"mode": 0}, "color": first_c})
                 else:
-                    mqtt_publish("cmd", {"on": True, "effect": {"mode": m}})
+                    mqtt_publish_after_shelly("cmd", {"on": True, "effect": {"mode": m}})
             else:
                 if m == 0:
                     with state_lock:
@@ -525,7 +629,7 @@ def apply_light_state(light_id, req_data):
                 if on_val:
                     esp_state["led_on"] = True
             if on_val:
-                mqtt_publish("cmd", {"on": True, "twinkle": {"enabled": True}})
+                mqtt_publish_after_shelly("cmd", {"on": True, "twinkle": {"enabled": True}})
             else:
                 mqtt_publish("cmd/twinkle", {"enabled": False})
             responses.append({"success": {f"/lights/{light_id}/state/on": on_val}})
@@ -697,7 +801,7 @@ def _get_light_is_on(light_id):
             return esp_state["led_on"]
         if role.startswith("relay_"):
             return esp_state["relays"][int(role.split("_")[1])]
-        if role == "all":
+        if role in ("all", "presepe_smart"):
             return esp_state["led_on"] or any(esp_state["relays"])
         if role == "custom":
             return esp_state["led_on"] and (esp_state["effect_mode"] == 15)

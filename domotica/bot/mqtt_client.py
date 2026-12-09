@@ -58,6 +58,22 @@ class MQTTDeviceTracker(ReportsMixin, NetworkMixin, AlertsMixin, ParsersMixin):
         self.io_outputs = {} # {0: state}
         self.last_alarm_arm_time = 0.0
         self.last_alarm_disarm_time = 0.0
+        self.presepe_boot_until = 0.0
+        self.presepe_shut_until = 0.0
+        self.presepe_shut_logged = False
+        self.presepe_boot_logged = False
+        self._presepe_pending_power_changes = []
+        self._presepe_power_timer = None
+        self._presepe_burst_from_all_off = False
+        self.presepe_force_off_until = 0.0
+        self._presepe_last_force_off_ts = 0.0
+        try:
+            _disarm_file = os.path.join(BASE_DIR, "last_disarm.json")
+            if os.path.exists(_disarm_file):
+                with open(_disarm_file, "r", encoding="utf-8") as _df:
+                    self.last_alarm_disarm_time = float(json.load(_df).get("ts", 0.0))
+        except Exception:
+            pass
         self.pending_camera_notifications = {}  # {device_key: threading.Timer}
 
         # Mappa per voltmetro feedback serranda
@@ -82,6 +98,9 @@ class MQTTDeviceTracker(ReportsMixin, NetworkMixin, AlertsMixin, ParsersMixin):
         self.presepe_state_ts = 0.0
         self.presepe_online = None
         self.presepe_auto_seq = 0
+        self.last_house_disarm_time = 0.0
+        self.presepe_waiting_kitchen_on = False
+        self.presepe_paused_by_kitchen = False
         self.termostato_schedule = None
         self.daikin_data = None
         self.bosch_data = None

@@ -130,3 +130,6 @@ ZTE_SYSLOG_TARGET_IP = os.getenv("ZTE_SYSLOG_TARGET_IP", "192.168.0.2").strip()
 OPENWRT_ROUTER_IP = os.getenv("OPENWRT_ROUTER_IP", "192.168.1.1").strip()
 OPENWRT_SSH_KEY = os.getenv("OPENWRT_SSH_KEY", "/root/.ssh/id_openwrt").strip()
 VOIP_RING_FILTER_PRESENCE = os.getenv("VOIP_RING_FILTER_PRESENCE", "True").strip().lower() in ["true", "1", "yes"]
+
+# Fascia oraria blocco accensione Presepe al disinserimento allarme
+PRESEPE_QUIET_HOURS = os.getenv("PRESEPE_QUIET_HOURS", "02:00-10:00").strip()

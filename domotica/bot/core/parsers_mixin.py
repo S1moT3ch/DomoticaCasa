@@ -1,4 +1,5 @@
 import json
+import math
 import time
 import sys
 import socket
@@ -99,6 +100,14 @@ class ParsersMixin:
                         print(f"[CAMERA NOTIF PENDING] Notifica per {label} ({st_txt}) posticipata di 10s per verificare eventuale inserimento allarme.")
                         return
 
+                if device_key == "luce_cucina" and hasattr(self, "_on_kitchen_light_changed"):
+                    threading.Thread(
+                        target=self._on_kitchen_light_changed,
+                        args=(bool(new_is_on),),
+                        daemon=True,
+                        name="PresepeKitchenSync"
+                    ).start()
+
                 print(f"[NOTIFICA DISPOSITIVO {category}] {msg} {extra_info}")
                 if self.notification_callback:
                     self.notification_callback(category, msg)
@@ -126,6 +135,12 @@ class ParsersMixin:
                     print(f"[ALARM GUARD] Input Allarme {channel_id} INSERITO: soppresse notifiche telecamere pendenti.")
                 else:
                     self.last_alarm_disarm_time = time.time()
+                    try:
+                        _disarm_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "last_disarm.json")
+                        with open(_disarm_file, "w", encoding="utf-8") as _df:
+                            json.dump({"ts": self.last_alarm_disarm_time}, _df)
+                    except Exception:
+                        pass
                     # Annulla eventuali notifiche pendenti di telecamere
                     if hasattr(self, "pending_camera_notifications"):
                         for t in list(self.pending_camera_notifications.values()):
@@ -216,15 +231,203 @@ class ParsersMixin:
         print(f"[PRESEPE AUTO] Presepe.shelly/rpc -> Switch.Set on={bool(is_on)}")
         return True
 
+    def _compute_astro_gioia(self, now=None):
+        """Calcola alba e tramonto per Gioia del Colle (LAT=40.80, LON=16.92) con la stessa formula dello Shelly."""
+        LAT = 40.80
+        LON = 16.92
+        if now is None:
+            now = datetime.now().astimezone()
+        tz_offset = int(round(now.utcoffset().total_seconds() / 3600.0)) if now.utcoffset() else 1
+        if tz_offset not in (1, 2):
+            tz_offset = 2
+
+        day = now.day
+        month = now.month
+        year = now.year
+        N = math.floor(275 * month / 9) - (math.floor((month + 9) / 12) * (1 + math.floor((year - 4 * math.floor(year / 4) + 2) / 3))) + day - 30
+        lng_hour = LON / 15.0
+        t_rise = N + ((6.0 - lng_hour) / 24.0)
+        t_set = N + ((18.0 - lng_hour) / 24.0)
+        M_rise = (0.9856 * t_rise) - 3.289
+        M_set = (0.9856 * t_set) - 3.289
+        L_rise = (M_rise + (1.916 * math.sin(M_rise * 0.01745)) + (0.020 * math.sin(2 * M_rise * 0.01745)) + 282.634) % 360.0
+        L_set = (M_set + (1.916 * math.sin(M_set * 0.01745)) + (0.020 * math.sin(2 * M_set * 0.01745)) + 282.634) % 360.0
+        RA_rise = 180.0 / math.pi * math.atan(0.91764 * math.tan(L_rise * 0.01745))
+        RA_set = 180.0 / math.pi * math.atan(0.91764 * math.tan(L_set * 0.01745))
+        RA_rise = (RA_rise + (math.floor(L_rise / 90.0) * 90.0) - (math.floor(RA_rise / 90.0) * 90.0)) / 15.0
+        RA_set = (RA_set + (math.floor(L_set / 90.0) * 90.0) - (math.floor(RA_set / 90.0) * 90.0)) / 15.0
+        sin_dec = 0.39782 * math.sin(L_rise * 0.01745)
+        cos_dec = math.cos(math.asin(sin_dec))
+        cos_h = (math.cos(90.83 * 0.01745) - (sin_dec * math.sin(LAT * 0.01745))) / (cos_dec * math.cos(LAT * 0.01745))
+        cos_h = max(-1.0, min(1.0, cos_h))
+        H_rise = (360.0 - 180.0 / math.pi * math.acos(cos_h)) / 15.0
+        H_set = (180.0 / math.pi * math.acos(cos_h)) / 15.0
+        T_rise = H_rise + RA_rise - (0.06571 * t_rise) - 6.622
+        T_set = H_set + RA_set - (0.06571 * t_set) - 6.622
+        UT_rise = (T_rise - lng_hour + 24.0) % 24.0
+        UT_set = (T_set - lng_hour + 24.0) % 24.0
+        return (UT_rise + tz_offset) % 24.0, (UT_set + tz_offset) % 24.0
+
+    def _get_presepe_now(self):
+        """Restituisce datetime attuale o orario simulato se PRESEPE_TEST_TIME (HH:MM) e' impostato nel .env."""
+        now = datetime.now().astimezone()
+        test_t = os.getenv("PRESEPE_TEST_TIME", "").strip()
+        try:
+            env_p = getattr(config, "env_file", "")
+            if env_p and os.path.exists(env_p):
+                with open(env_p, "r", encoding="utf-8") as ef:
+                    for line in ef:
+                        ls = line.strip()
+                        if ls.startswith("PRESEPE_TEST_TIME="):
+                            test_t = ls.split("=", 1)[1].strip().strip('"').strip("'")
+                            break
+        except Exception:
+            pass
+        test_t = test_t.replace(".", ":")
+        if test_t and ":" in test_t:
+            try:
+                th, tm = [int(x) for x in test_t.split(":", 1)]
+                return now.replace(hour=th, minute=tm, second=0, microsecond=0)
+            except Exception:
+                pass
+        return now
+
+    def _is_after_sunset(self):
+        """Restituisce True se siamo dopo il tramonto / notte (non tra alba e tramonto)."""
+        now = self._get_presepe_now()
+        rise, sset = self._compute_astro_gioia(now)
+        now_h = now.hour + (now.minute / 60.0)
+        is_day = (now_h >= rise and now_h < sset)
+        return not is_day
+
+    def _is_in_presepe_quiet_hours(self):
+        """Verifica se l'orario attuale rientra in PRESEPE_QUIET_HOURS (es. 02:00-10:00)."""
+        raw = getattr(config, "PRESEPE_QUIET_HOURS", "02:00-10:00").strip()
+        if not raw or "-" not in raw:
+            return False
+        try:
+            start_s, end_s = [p.strip().replace(".", ":") for p in raw.split("-", 1)]
+            sh, sm = [int(x) for x in start_s.split(":")]
+            eh, em = [int(x) for x in end_s.split(":")]
+            start_m = sh * 60 + sm
+            end_m = eh * 60 + em
+            now = self._get_presepe_now()
+            cur_m = now.hour * 60 + now.minute
+            if start_m <= end_m:
+                return start_m <= cur_m < end_m
+            else:
+                return cur_m >= start_m or cur_m < end_m
+        except Exception as e:
+            print(f"[!] Errore parsing PRESEPE_QUIET_HOURS='{raw}': {e}")
+            return False
+
+    def _auto_presepe_turn_on_direct(self, seq_id):
+        """Attende che Presepe.home sia online (se appena alimentato) e accende direttamente LED e 3 relè."""
+        try:
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                with self.lock:
+                    if getattr(self, "presepe_auto_seq", 0) != seq_id:
+                        return
+                    if getattr(self, "presepe_online", None) == "online":
+                        break
+                time.sleep(0.5)
+
+            with self.lock:
+                if getattr(self, "presepe_auto_seq", 0) != seq_id:
+                    return
+                self.presepe_force_off_until = 0.0
+                self.presepe_boot_until = time.time() + 20.0
+                self.presepe_boot_logged = False
+                self.presepe_shut_logged = False
+                if self.client:
+                    self.client.publish("Presepe.home/cmd", json.dumps({"on": True, "relays": [True, True, True]}))
+                    print("[PRESEPE AUTO] Accensione diretta Presepe (LED ON + 3 Relè ON).")
+                    if getattr(self, "event_logger", None) is not None:
+                        self.event_logger.log_event("presepe", "Presepe", "Automazione Luce Cucina -> Accensione diretta LED & Relè ON 🟢")
+        except Exception as e:
+            print(f"[!] Errore _auto_presepe_turn_on_direct: {e}")
+
+    def _on_kitchen_light_changed(self, is_on):
+        """Gestisce sincronizzazione Presepe con Luce Cucina dopo disinserimento allarme."""
+        try:
+            with self.lock:
+                # Valida solo se Allarme Casa (Input 1) è DISINSERITO e fuori da quiet hours
+                if self.io_inputs.get(1) is not False:
+                    return
+                if self._is_in_presepe_quiet_hours():
+                    return
+                if not self._is_after_sunset():
+                    return
+
+                seq_id = getattr(self, "presepe_auto_seq", 0)
+                now = time.time()
+
+                if is_on:
+                    if getattr(self, "presepe_waiting_kitchen_on", False) or getattr(self, "presepe_paused_by_kitchen", False):
+                        self.presepe_waiting_kitchen_on = False
+                        self.presepe_paused_by_kitchen = False
+                        print("[PRESEPE AUTO] Luce Cucina ACCESA -> avvio accensione diretta Presepe.")
+                        threading.Thread(
+                            target=self._auto_presepe_turn_on_direct,
+                            args=(seq_id,),
+                            daemon=True,
+                            name="PresepeDirectOn"
+                        ).start()
+                else:
+                    elapsed = now - getattr(self, "last_house_disarm_time", 0.0)
+                    if elapsed <= 600.0:
+                        self.presepe_paused_by_kitchen = True
+                        self.presepe_waiting_kitchen_on = False
+                        if self.client:
+                            self.client.publish("Presepe.home/cmd", json.dumps({"on": False, "relays": [False, False, False]}))
+                        print(f"[PRESEPE AUTO] Luce Cucina SPENTA entro {elapsed:.0f}s da disinserimento -> Presepe OFF (LED & Relè OFF).")
+                        if getattr(self, "event_logger", None) is not None:
+                            self.event_logger.log_event("presepe", "Presepe", "Luce Cucina spenta entro 10m da disinserimento -> LED & Relè OFF 🔴")
+        except Exception as e:
+            print(f"[!] Errore _on_kitchen_light_changed: {e}")
+
     def _auto_presepe_on_disarm(self, seq_id):
-        """Allarme Casa disinserito -> accende Presepe.shelly."""
+        """Allarme Casa disinserito -> accende Presepe.shelly e gestisce logica tramonto / quiet hours / Luce Cucina."""
         try:
             with self.lock:
                 if getattr(self, "presepe_auto_seq", 0) != seq_id:
                     return
+                self.last_house_disarm_time = time.time()
+                self.presepe_waiting_kitchen_on = False
+                self.presepe_paused_by_kitchen = False
+
+                if self._is_in_presepe_quiet_hours():
+                    print("[PRESEPE AUTO] Disinserimento in fascia quiet (PRESEPE_QUIET_HOURS): Presepe.shelly NON acceso.")
+                    return
+
                 self._set_presepe_shelly_power(True)
+
                 if getattr(self, "event_logger", None) is not None:
                     self.event_logger.log_event("command", "Automazione Allarme", "Allarme Casa disinserito 🔓 -> Presepe.shelly ACCESO 🟢")
+
+                if self._is_after_sunset():
+                    kitchen_on = (self.device_states_history.get("luce_cucina") is True)
+                    if kitchen_on:
+                        self.presepe_force_off_until = 0.0
+                        print("[PRESEPE AUTO] Dopo il tramonto + Luce Cucina già ACCESA -> accensione Presepe.")
+                        threading.Thread(
+                            target=self._auto_presepe_turn_on_direct,
+                            args=(seq_id,),
+                            daemon=True,
+                            name="PresepeDirectOn"
+                        ).start()
+                    else:
+                        self.presepe_force_off_until = time.time() + 25.0
+                        self._presepe_last_force_off_ts = 0.0
+                        self.presepe_shut_logged = True
+                        self.presepe_waiting_kitchen_on = True
+                        print("[PRESEPE AUTO] Dopo il tramonto: in attesa accensione Luce Cucina via MQTT (forzato OFF boot ESP32).")
+                else:
+                    self.presepe_force_off_until = time.time() + 25.0
+                    self._presepe_last_force_off_ts = 0.0
+                    self.presepe_shut_logged = True
+                    print("[PRESEPE AUTO] È giorno (prima del tramonto): acceso solo Presepe.shelly (forzato OFF boot ESP32).")
         except Exception as e:
             print(f"[!] Errore _auto_presepe_on_disarm: {e}")
 
@@ -232,14 +435,33 @@ class ParsersMixin:
         """Allarme Casa inserito -> lancia shutdown animato su Presepe.home e poi spegne Presepe.shelly."""
         try:
             with self.lock:
+                self.presepe_waiting_kitchen_on = False
+                self.presepe_paused_by_kitchen = False
                 if getattr(self, "presepe_auto_seq", 0) != seq_id:
                     return
                 if not self.client:
                     return
+
+                is_offline = (getattr(self, "presepe_online", "online") == "offline")
+                st = getattr(self, "presepe_state", None)
+                already_off = False
+                if is_offline:
+                    already_off = True
+                elif isinstance(st, dict):
+                    led_off = (st.get("on") is False)
+                    relays = st.get("relays", [])
+                    relays_off = isinstance(relays, list) and all(not r for r in relays)
+                    if led_off and relays_off:
+                        already_off = True
+
+                if already_off:
+                    print("[PRESEPE AUTO] Presepe già spento/offline: salto sequenza shutdown e spengo solo Presepe.shelly.")
+                    self._set_presepe_shelly_power(False)
+                    return
+
                 t_start = time.time()
                 self.client.publish("Presepe.home/cmd/shutdown", "")
                 print("[PRESEPE AUTO] Inviato comando shutdown su Presepe.home/cmd/shutdown")
-                is_offline = (getattr(self, "presepe_online", "online") == "offline")
 
             if is_offline:
                 time.sleep(1.0)
@@ -266,8 +488,6 @@ class ParsersMixin:
                 if getattr(self, "presepe_auto_seq", 0) != seq_id:
                     return
                 self._set_presepe_shelly_power(False)
-                if getattr(self, "event_logger", None) is not None:
-                    self.event_logger.log_event("command", "Automazione Allarme", "Allarme Casa inserito 🚨 -> Shutdown Presepe completato e Presepe.shelly SPENTO 🔴")
         except Exception as e:
             print(f"[!] Errore _auto_presepe_shutdown_on_arm: {e}")
 
@@ -570,66 +790,175 @@ class ParsersMixin:
             new_onl = payload.strip().lower()
             old_onl = getattr(self, "presepe_online", None)
             self.presepe_online = new_onl
+            now_t = time.time()
             if old_onl is not None and old_onl != new_onl:
-                st_str = "ONLINE 🟢" if new_onl == "online" else "OFFLINE 🔴"
-                if hasattr(self, "event_logger") and self.event_logger:
-                    self.event_logger.log_event("presepe", "Presepe", f"Controller ESP32 {st_str}")
-                if self.notification_callback:
-                    msg_p = f"🎄 *NOTIFICA PRESEPE ESP32*\n\nIl controller Presepe è ora **{st_str}**."
-                    self.notification_callback("presepe", msg_p)
+                if new_onl == "online":
+                    if now_t <= getattr(self, "presepe_force_off_until", 0.0):
+                        if self.client:
+                            self.client.publish("Presepe.home/cmd", json.dumps({"on": False, "relays": [False, False, False]}))
+                            self._presepe_last_force_off_ts = now_t
+                            print("[PRESEPE AUTO] ESP32 online durante fascia/attesa OFF -> inviato comando OFF immediato.")
+                    else:
+                        self.presepe_boot_until = now_t + 20.0
+                        self.presepe_boot_logged = False
+                elif new_onl == "offline":
+                    # Se siamo dentro una sequenza di shutdown già loggata, non duplicare OFFLINE
+                    if now_t > getattr(self, "presepe_shut_until", 0.0) and not getattr(self, "presepe_shut_logged", False):
+                        if hasattr(self, "event_logger") and self.event_logger:
+                            self.event_logger.log_event("presepe", "Presepe", "Presepe SPENTO 🔴")
+                    if self.notification_callback:
+                        self.notification_callback("presepe", "🎄 *NOTIFICA PRESEPE ESP32*\n\nIl controller Presepe è ora **OFFLINE 🔴**.")
             return None
+
         if topic_lower.startswith("presepe.home/cmd"):
-            # Logghiamo qui solo i comandi speciali (shutdown / save) che non hanno un campo dedicato in /state;
-            # tutti gli altri cambi (LED, colore, effetto, twinkle, relè) vengono loggati una sola volta su Presepe.home/state.
-            is_special = (
-                topic_lower in ("presepe.home/cmd/shutdown", "presepe.home/cmd/save")
-                or (isinstance(json_data, dict) and (json_data.get("save") or json_data.get("shutdown")))
-            )
-            if is_special and hasattr(self, "event_logger") and self.event_logger:
+            now_t = time.time()
+            if topic_lower == "presepe.home/cmd/shutdown" or (isinstance(json_data, dict) and json_data.get("shutdown")):
+                self.presepe_shut_until = now_t + 15.0
+                self.presepe_shut_logged = False
+                return None
+            if isinstance(json_data, dict) and json_data.get("on") is False and json_data.get("relays") == [False, False, False]:
+                self.presepe_shut_until = now_t + 10.0
+                self.presepe_shut_logged = False
+                return None
+            if isinstance(json_data, dict) and json_data.get("on") is True and json_data.get("relays") == [True, True, True]:
+                self.presepe_boot_until = now_t + 10.0
+                self.presepe_boot_logged = False
+                return None
+            is_save = (topic_lower == "presepe.home/cmd/save" or (isinstance(json_data, dict) and json_data.get("save")))
+            if is_save and hasattr(self, "event_logger") and self.event_logger:
                 sub = topic.split("Presepe.home/", 1)[-1] if "Presepe.home/" in topic else topic
                 p_short = (payload or "(vuoto)")[:120]
                 self.event_logger.log_event("presepe", "Presepe", f"Comando {sub}: {p_short}")
             return None
+
         if topic_lower == "presepe.home/state":
             if isinstance(json_data, dict):
                 prev = getattr(self, "presepe_state", None)
                 self.presepe_state = json_data
-                self.presepe_state_ts = time.time()
+                now_t = time.time()
+                self.presepe_state_ts = now_t
+
+                new_on = bool(json_data.get("on", False))
+                new_eff = json_data.get("effect", {}).get("mode", 0) if isinstance(json_data.get("effect"), dict) else 0
+                new_tw = bool(json_data.get("twinkle", {}).get("enabled", False)) if isinstance(json_data.get("twinkle"), dict) else False
+                new_col = json_data.get("color", {}).get("hex", "") if isinstance(json_data.get("color"), dict) else ""
+                new_rel = json_data.get("relays", [False, False, False])
+                all_rel_off = isinstance(new_rel, list) and all(not bool(r) for r in new_rel)
+                any_rel_on = isinstance(new_rel, list) and any(bool(r) for r in new_rel)
+
+                if now_t <= getattr(self, "presepe_force_off_until", 0.0):
+                    if new_on or any_rel_on:
+                        if self.client and (now_t - getattr(self, "_presepe_last_force_off_ts", 0.0)) >= 0.8:
+                            self.client.publish("Presepe.home/cmd", json.dumps({"on": False, "relays": [False, False, False]}))
+                            self._presepe_last_force_off_ts = now_t
+                            print("[PRESEPE AUTO] Stato ON rilevato al boot in fascia/attesa OFF -> forzato LED & Relè OFF.")
+                    return None
+
                 if hasattr(self, "event_logger") and self.event_logger:
-                    changes = []
-                    new_on = bool(json_data.get("on", False))
-                    new_eff = json_data.get("effect", {}).get("mode", 0) if isinstance(json_data.get("effect"), dict) else 0
-                    new_tw = bool(json_data.get("twinkle", {}).get("enabled", False)) if isinstance(json_data.get("twinkle"), dict) else False
-                    new_col = json_data.get("color", {}).get("hex", "") if isinstance(json_data.get("color"), dict) else ""
-                    new_rel = json_data.get("relays", [False, False, False])
+                    all_rel_on = isinstance(new_rel, list) and len(new_rel) >= 3 and all(bool(r) for r in new_rel[:3])
+                    # 1. Riconoscimento sequenza BOOT / ACCENSIONE COMPLETA
+                    in_boot = (now_t <= getattr(self, "presepe_boot_until", 0.0))
+                    is_full_on_step = (
+                        isinstance(prev, dict)
+                        and not bool(prev.get("on", False)) and new_on
+                        and isinstance(prev.get("relays"), list) and all(not bool(r) for r in prev.get("relays", []))
+                        and any_rel_on
+                    )
+                    is_burst_on = getattr(self, "_presepe_burst_from_all_off", False) and new_on and all_rel_on
+                    if in_boot or is_full_on_step or is_burst_on:
+                        if (new_on or any_rel_on) and not getattr(self, "presepe_boot_logged", False):
+                            t_old = getattr(self, "_presepe_power_timer", None)
+                            if t_old is not None:
+                                t_old.cancel()
+                                self._presepe_power_timer = None
+                            self._presepe_pending_power_changes = []
+                            self._presepe_burst_from_all_off = False
+                            self.presepe_boot_logged = True
+                            self.presepe_shut_logged = False
+                            self.event_logger.log_event("presepe", "Presepe", "Presepe ACCESO 🟢")
+                            if isinstance(prev, dict) and self.notification_callback:
+                                self.notification_callback("presepe", "🎄 *NOTIFICA PRESEPE ESP32*\n\n• Presepe **ACCESO 🟢**")
+                        return None
+
+                    # 2. Riconoscimento sequenza SHUTDOWN / SPEGNIMENTO COMPLETO
+                    in_shut = (now_t <= getattr(self, "presepe_shut_until", 0.0))
+                    is_full_off_step = (
+                        isinstance(prev, dict)
+                        and (bool(prev.get("on", False)) or any(bool(r) for r in prev.get("relays", [])))
+                        and (not new_on) and all_rel_off
+                    )
+                    if in_shut or is_full_off_step:
+                        if (not new_on) and all_rel_off and not getattr(self, "presepe_shut_logged", False):
+                            t_old = getattr(self, "_presepe_power_timer", None)
+                            if t_old is not None:
+                                t_old.cancel()
+                                self._presepe_power_timer = None
+                            self._presepe_pending_power_changes = []
+                            self._presepe_burst_from_all_off = False
+                            self.presepe_shut_logged = True
+                            self.presepe_boot_logged = False
+                            self.event_logger.log_event("presepe", "Presepe", "Presepe SPENTO 🔴")
+                            if isinstance(prev, dict) and self.notification_callback:
+                                self.notification_callback("presepe", "🎄 *NOTIFICA PRESEPE ESP32*\n\n• Presepe **SPENTO 🔴**")
+                        return None
+
+                    # 3. Modifiche singole/manuali (colore, effetto, twinkle, singolo relè)
+                    power_changes = []
+                    other_changes = []
                     if not isinstance(prev, dict):
-                        rel_str = " ".join([f"R{i+1}:{'ON' if bool(new_rel[i]) else 'OFF'}" for i in range(min(3, len(new_rel)))])
-                        changes.append(f"Stato iniziale LED={'ON' if new_on else 'OFF'} {new_col} Eff={new_eff} Tw={'ON' if new_tw else 'OFF'} | {rel_str}")
+                        # Al riavvio del bot, evita log ridondanti se invariato
+                        pass
                     else:
                         if bool(prev.get("on", False)) != new_on:
-                            changes.append(f"LED {'ACCESO 🟢' if new_on else 'SPENTO 🔴'}")
+                            power_changes.append(f"LED {'ACCESO 🟢' if new_on else 'SPENTO 🔴'}")
                         old_eff = prev.get("effect", {}).get("mode", 0) if isinstance(prev.get("effect"), dict) else 0
                         if old_eff != new_eff:
-                            changes.append(f"Effetto {old_eff}->{new_eff}")
+                            other_changes.append(f"Effetto {old_eff}->{new_eff}")
                         old_tw = bool(prev.get("twinkle", {}).get("enabled", False)) if isinstance(prev.get("twinkle"), dict) else False
                         if old_tw != new_tw:
-                            changes.append(f"Twinkle {'ON' if new_tw else 'OFF'}")
+                            other_changes.append(f"Twinkle {'ON' if new_tw else 'OFF'}")
                         old_col = prev.get("color", {}).get("hex", "") if isinstance(prev.get("color"), dict) else ""
                         if old_col != new_col and new_col:
-                            changes.append(f"Colore {new_col}")
+                            other_changes.append(f"Colore {new_col}")
                         old_rel = prev.get("relays", [False, False, False])
                         for i in range(min(3, len(new_rel))):
                             o_r = bool(old_rel[i]) if i < len(old_rel) else None
                             n_r = bool(new_rel[i])
                             if o_r != n_r:
-                                changes.append(f"Relè {i+1} {'ON 🟢' if n_r else 'OFF 🔴'}")
-                    if changes:
-                        summary_str = " | ".join(changes)
+                                power_changes.append(f"Relè {i+1} {'ON 🟢' if n_r else 'OFF 🔴'}")
+
+                    if other_changes:
+                        summary_str = " | ".join(other_changes)
                         self.event_logger.log_event("presepe", "Presepe", summary_str)
                         if isinstance(prev, dict) and self.notification_callback:
                             pretty_str = self.event_logger._format_presepe_status(summary_str, for_table=False)
                             msg_p = f"🎄 *NOTIFICA PRESEPE ESP32*\n\nAggiornamento stato:\n• {pretty_str}"
                             self.notification_callback("presepe", msg_p)
+
+                    if power_changes and isinstance(prev, dict):
+                        if not getattr(self, "_presepe_pending_power_changes", []):
+                            prev_all_off = (not bool(prev.get("on", False))) and all(not bool(r) for r in prev.get("relays", []))
+                            self._presepe_burst_from_all_off = prev_all_off
+                        self._presepe_pending_power_changes.extend(power_changes)
+                        t_old = getattr(self, "_presepe_power_timer", None)
+                        if t_old is not None:
+                            t_old.cancel()
+                        def _flush_p():
+                            with self.lock:
+                                self._presepe_power_timer = None
+                                pend = list(getattr(self, "_presepe_pending_power_changes", []))
+                                self._presepe_pending_power_changes = []
+                                self._presepe_burst_from_all_off = False
+                            if pend and hasattr(self, "event_logger") and self.event_logger:
+                                s_str = " | ".join(pend)
+                                self.event_logger.log_event("presepe", "Presepe", s_str)
+                                if self.notification_callback:
+                                    p_str = self.event_logger._format_presepe_status(s_str, for_table=False)
+                                    self.notification_callback("presepe", f"🎄 *NOTIFICA PRESEPE ESP32*\n\nAggiornamento stato:\n• {p_str}")
+                        t_new = threading.Timer(2.5, _flush_p)
+                        t_new.daemon = True
+                        t_new.start()
+                        self._presepe_power_timer = t_new
             return None
 
         # --- 0. TERMOSTATO BTICINO / NETATMO E CLIMA DAIKIN ---

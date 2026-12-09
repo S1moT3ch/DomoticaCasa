@@ -1295,6 +1295,10 @@ class EventLogger:
     def _format_presepe_status(self, d, for_table=False):
         import json, re
         d_str = (d or "").strip()
+        if d_str == "Presepe ACCESO 🟢":
+            return "ACCESO 🟢" if for_table else "🟢 Presepe ACCESO"
+        if d_str == "Presepe SPENTO 🔴":
+            return "SPENTO 🔴" if for_table else "🔴 Presepe SPENTO"
         if "ONLINE" in d_str.upper():
             return "ONLINE ✅" if for_table else "✅ ONLINE"
         if "OFFLINE" in d_str.upper():
