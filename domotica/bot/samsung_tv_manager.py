@@ -199,7 +199,7 @@ def _ensure_presepe_shelly_on():
     if not mqtt_client:
         return False
     try:
-        rpc = json.dumps({"id": 1, "method": "Switch.Set", "params": {"id": 0, "on": True}})
+        rpc = json.dumps({"id": 1, "src": "presepe_sinric", "method": "Switch.Set", "params": {"id": 0, "on": True}})
         mqtt_client.publish("Presepe.shelly/rpc", rpc)
         print("[Alexa SinricPro -> Shelly] Presepe.shelly/rpc Switch.Set on=True")
         return True

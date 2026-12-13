@@ -66,6 +66,7 @@ BRIDGE_UUID = f"2f402f80-da50-11e1-9b23-{BRIDGE_SERIAL}"
 
 # --- STATO CONDIVISO ---
 state_lock = threading.Lock()
+_shelly_status_event = threading.Event()
 mqtt_client = None
 sinric_client = None
 last_sinric_cmd_ts = 0.0
@@ -180,7 +181,7 @@ def ensure_presepe_shelly_on():
     if mqtt_client is None:
         return False
     try:
-        rpc = json.dumps({"id": 1, "method": "Switch.Set", "params": {"id": 0, "on": True}})
+        rpc = json.dumps({"id": 1, "src": "presepe_hue_bridge", "method": "Switch.Set", "params": {"id": 0, "on": True}})
         info = mqtt_client.publish("Presepe.shelly/rpc", rpc)
         print(f"[Alexa -> Shelly] Presepe.shelly/rpc Switch.Set on=True (rc={info.rc})")
         return True
@@ -229,7 +230,7 @@ def on_mqtt_connect(client, userdata, flags, rc, properties=None):
         print(f"[MQTT] Connesso a {MQTT_BROKER}:{MQTT_PORT}")
         client.subscribe(f"{BASE_TOPIC}/state")
         client.subscribe(f"{BASE_TOPIC}/status")
-        client.subscribe("Presepe.shelly/status/switch:0")
+        client.subscribe("Presepe.shelly/#")
         client.subscribe("presepe_hue_bridge/rpc")
         client.publish(f"{BASE_TOPIC}/cmd/state", "")
         client.publish("Presepe.shelly/rpc", json.dumps({"id": 99, "src": "presepe_hue_bridge", "method": "Switch.GetStatus", "params": {"id": 0}}))
@@ -240,32 +241,35 @@ def on_mqtt_connect(client, userdata, flags, rc, properties=None):
 def on_mqtt_message(client, userdata, msg):
     topic = msg.topic
     payload = msg.payload.decode("utf-8", errors="ignore").strip()
-    if topic == "Presepe.shelly/status/switch:0":
+    if topic in ("Presepe.shelly/status/switch:0", "Presepe.shelly/events/rpc", "presepe_hue_bridge/rpc") or topic.startswith("Presepe.shelly/"):
         try:
-            sdata = json.loads(payload)
-            if isinstance(sdata, dict) and "output" in sdata:
-                with state_lock:
-                    esp_state["shelly_on"] = bool(sdata["output"])
-                print(f"[Shelly] Presepe.shelly output = {esp_state['shelly_on']}")
-        except Exception:
-            pass
-        return
-    if topic == "presepe_hue_bridge/rpc":
-        try:
-            rdata = json.loads(payload)
-            res = rdata.get("result") if isinstance(rdata, dict) else None
-            if isinstance(res, dict) and "output" in res:
-                with state_lock:
-                    esp_state["shelly_on"] = bool(res["output"])
-                print(f"[Shelly RPC] Presepe.shelly output = {esp_state['shelly_on']}")
+            sdata = json.loads(payload) if payload.startswith("{") else None
+            if isinstance(sdata, dict):
+                out_val = None
+                if "output" in sdata:
+                    out_val = bool(sdata["output"])
+                elif isinstance(sdata.get("result"), dict) and "output" in sdata["result"]:
+                    out_val = bool(sdata["result"]["output"])
+                elif isinstance(sdata.get("params"), dict) and isinstance(sdata["params"].get("switch:0"), dict) and "output" in sdata["params"]["switch:0"]:
+                    out_val = bool(sdata["params"]["switch:0"]["output"])
+                if out_val is not None:
+                    with state_lock:
+                        esp_state["shelly_on"] = out_val
+                    _shelly_status_event.set()
+                    print(f"[Shelly] Presepe.shelly output = {out_val} (da {topic})")
         except Exception:
             pass
         return
     if topic == f"{BASE_TOPIC}/status":
         print(f"[ESP32] status = {payload}")
+        is_onl = (payload.lower() == "online")
         with state_lock:
-            esp_state["online"] = (payload.lower() == "online")
-        if payload.lower() == "online":
+            esp_state["online"] = is_onl
+            if not is_onl:
+                esp_state["led_on"] = False
+                esp_state["relays"] = [False, False, False]
+                esp_state["twinkle"] = False
+        if is_onl:
             client.publish(f"{BASE_TOPIC}/cmd/state", "")
     elif topic == f"{BASE_TOPIC}/state":
         with state_lock:
@@ -550,15 +554,26 @@ def apply_light_state(light_id, req_data):
         if "on" in req_data:
             on_val = bool(req_data["on"])
             if on_val:
+                if mqtt_client is not None:
+                    _shelly_status_event.clear()
+                    try:
+                        mqtt_client.publish(
+                            "Presepe.shelly/rpc",
+                            json.dumps({"id": 100, "src": "presepe_hue_bridge", "method": "Switch.GetStatus", "params": {"id": 0}}),
+                        )
+                    except Exception:
+                        pass
+                    _shelly_status_event.wait(timeout=0.6)
                 with state_lock:
                     shelly_is_on = esp_state.get("shelly_on")
-                    if shelly_is_on is None:
-                        shelly_is_on = esp_state.get("online", False)
+                    esp_onl = esp_state.get("online", False)
+                if shelly_is_on is None:
+                    shelly_is_on = esp_onl
                 if not shelly_is_on:
                     ensure_presepe_shelly_on()
                     with state_lock:
                         esp_state["shelly_on"] = True
-                    print("[Alexa -> Presepe] Presepe.shelly era SPENTO -> acceso solo Presepe.shelly.")
+                    print("[Alexa -> Presepe] Presepe.shelly SPENTO -> acceso solo Presepe.shelly.")
                 else:
                     with state_lock:
                         esp_state["led_on"] = True
