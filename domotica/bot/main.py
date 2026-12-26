@@ -122,6 +122,31 @@ def main():
     main_bot.start_polling()
 
 
+def send_blackout_wol(tracker=None, dry_run=False):
+    """Invia un pacchetto Wake-on-LAN al PC server configurato al rilevamento/ripristino di un blackout."""
+    import wakeonlan
+    mac = getattr(config, "BLACKOUT_WOL_MAC", "00:15:5d:38:01:00").strip()
+    ip = getattr(config, "BLACKOUT_WOL_IP", "192.168.1.193").strip()
+    if not mac:
+        print("[BLACKOUT WOL] BLACKOUT_WOL_MAC non configurato, salto invio WOL.")
+        return False
+
+    if dry_run:
+        print(f"[BLACKOUT WOL] (DRY-RUN) Simulazione invio Magic Packet WOL a {ip} ({mac})")
+        return True
+
+    wakeonlan.send_magic_packet(mac)
+    wakeonlan.send_magic_packet(mac, ip_address="192.168.1.255")
+    print(f"[BLACKOUT WOL] Inviato Magic Packet WOL a {ip} ({mac})")
+    if tracker and getattr(tracker, "event_logger", None):
+        tracker.event_logger.log_event(
+            category="power",
+            device=f"Server {ip}",
+            details=f"Inviato pacchetto WOL post-blackout ({mac})",
+        )
+    return True
+
+
 def _start_heartbeat_thread(user_manager=None, tracker=None):
     """Thread in background per l'invio dell'heartbeat Vercel con la lista dinamica degli iscritti e telemetria per Alexa"""
     remote_url = getattr(config, "REMOTE_SERVER_URL", "https://powermonitor-one.vercel.app/api/heartbeat")
@@ -201,6 +226,10 @@ def _start_heartbeat_thread(user_manager=None, tracker=None):
                                         dev_name = "Rete Elettrica"
                                         down_det = "Assenza corrente / Blackout"
                                         up_det = f"Ripristino corrente (durata {dur}s)"
+                                        try:
+                                            send_blackout_wol(tracker=tracker)
+                                        except Exception as wol_e:
+                                            print(f"[!] Errore invio WOL post-blackout: {wol_e}")
                                     elif "server" in ev_type:
                                         dev_name = "Home Server"
                                         down_det = "Down Home Server"

@@ -133,3 +133,7 @@ VOIP_RING_FILTER_PRESENCE = os.getenv("VOIP_RING_FILTER_PRESENCE", "True").strip
 
 # Fascia oraria blocco accensione Presepe al disinserimento allarme
 PRESEPE_QUIET_HOURS = os.getenv("PRESEPE_QUIET_HOURS", "02:00-10:00").strip()
+
+# Wake-on-LAN automatico al ripristino dopo blackout
+BLACKOUT_WOL_IP = os.getenv("BLACKOUT_WOL_IP", "192.168.1.193").strip()
+BLACKOUT_WOL_MAC = os.getenv("BLACKOUT_WOL_MAC", "00:15:5d:38:01:00").strip()
